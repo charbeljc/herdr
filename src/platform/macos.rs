@@ -464,22 +464,30 @@ fn pty_proxy_nested_shell_pid_with(
     read_children: impl Fn(u32) -> Vec<u32>,
     read_info: impl Fn(u32) -> Option<libc::proc_bsdinfo>,
 ) -> Option<u32> {
-    if !super::is_pty_proxy_argv(&read_argv(pid)?) {
+    let argv = read_argv(pid)?;
+    if !super::is_pty_proxy_argv(&argv) {
         return None;
     }
+    let expected_shell = super::pty_proxy_shell_name(&argv);
 
     let candidates = read_children(pid)
         .into_iter()
         .filter_map(|child| {
             let info = read_info(child)?;
+            let name = comm_from_bsdinfo(&info)?;
             (info.e_tdev != 0).then_some(super::NestedShellCandidate {
                 pid: child,
                 tty: Some(info.e_tdev),
+                name,
             })
         })
         .collect::<Vec<_>>();
 
-    super::nested_pty_shell_pid((proxy_tty != 0).then_some(proxy_tty), candidates)
+    super::nested_pty_shell_pid(
+        (proxy_tty != 0).then_some(proxy_tty),
+        expected_shell.as_deref(),
+        candidates,
+    )
 }
 
 fn direct_child_pids(pid: u32) -> Vec<u32> {
@@ -602,12 +610,6 @@ fn process_group_pids(process_group_id: u32) -> Vec<u32> {
     }
 
     Vec::new()
-}
-
-/// Read `e_tpgid` (foreground process group of the controlling terminal)
-/// for the given PID.
-pub fn foreground_process_group_id(pid: u32) -> Option<u32> {
-    foreground_process_group_id_for_shell(pane_shell_pid(pid))
 }
 
 /// Read `e_tpgid` (foreground process group of the controlling terminal)

@@ -614,11 +614,13 @@ pub(crate) fn available_pane_shell_from_job(child_pid: u32, job: ForegroundJob) 
 /// A direct child of a terminal proxy, described by the facts needed to tell
 /// the shell it started on a nested pty from helpers it also started.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct NestedShellCandidate {
     pub pid: u32,
     /// Controlling terminal device, when the process has one.
     pub tty: Option<u32>,
+    /// Process name; the shell candidate must match the proxy's shell.
+    pub name: String,
 }
 
 /// True when `name` is the process name of a known pty proxy.
@@ -642,20 +644,52 @@ pub(crate) fn is_pty_proxy_argv(argv: &[String]) -> bool {
     is_pty_proxy_process_name(program) && argv.get(1).is_some_and(|arg| arg == "pty-proxy")
 }
 
+/// Shell binary named by a pty proxy's `--shell` option, normalized to its
+/// process name. `None` when the proxy leaves the choice to the user's login
+/// shell or when no shell option is present.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) fn pty_proxy_shell_name(argv: &[String]) -> Option<String> {
+    if !is_pty_proxy_argv(argv) {
+        return None;
+    }
+    let mut args = argv.iter().skip(2);
+    while let Some(arg) = args.next() {
+        let value = if arg == "--shell" {
+            args.next()?
+        } else if let Some(value) = arg.strip_prefix("--shell=") {
+            value
+        } else {
+            continue;
+        };
+        return Some(normalized_process_name(value));
+    }
+    None
+}
+
 /// Pick the shell a pty proxy started on its nested pty.
 ///
 /// The proxy opens a fresh pty for the shell, so the shell's controlling
 /// terminal differs from the proxy's. Helpers the proxy also starts keep the
-/// proxy's terminal or have none. Ambiguity keeps the old behavior instead of
-/// guessing.
+/// proxy's terminal or have none; a candidate must also be the shell named by
+/// the proxy (or a known pane shell when `--shell` is absent). Ambiguity keeps
+/// the old behavior instead of guessing.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(crate) fn nested_pty_shell_pid(
     proxy_tty: Option<u32>,
+    expected_shell: Option<&str>,
     candidates: impl IntoIterator<Item = NestedShellCandidate>,
 ) -> Option<u32> {
+    let expected_shell = expected_shell.map(normalized_process_name);
     let mut shells = candidates
         .into_iter()
         .filter(|candidate| candidate.tty.is_some_and(|tty| Some(tty) != proxy_tty))
+        .filter(|candidate| {
+            let name = normalized_process_name(&candidate.name);
+            match expected_shell.as_deref() {
+                Some(expected) => name == expected,
+                None => is_pane_shell_process_name(&name),
+            }
+        })
         .map(|candidate| candidate.pid);
     let shell = shells.next()?;
     shells.next().is_none().then_some(shell)
@@ -988,24 +1022,160 @@ mod tests {
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
-    fn nested_pty_shell_pid_requires_one_child_on_another_terminal() {
-        let candidate = |pid, tty| NestedShellCandidate { pid, tty };
+    fn pty_proxy_shell_name_reads_the_first_shell_option() {
+        let argv = |args: &[&str]| args.iter().map(|arg| arg.to_string()).collect::<Vec<_>>();
 
         assert_eq!(
-            nested_pty_shell_pid(Some(3), [candidate(10, Some(7))]),
+            pty_proxy_shell_name(&argv(&["atuin", "pty-proxy", "--shell", "/bin/bash"])),
+            Some("bash".to_string())
+        );
+        assert_eq!(
+            pty_proxy_shell_name(&argv(&[
+                "/usr/bin/atuin",
+                "pty-proxy",
+                "--debug-markers",
+                "--shell",
+                "/usr/bin/zsh",
+                "--shell",
+                "-l",
+            ])),
+            Some("zsh".to_string())
+        );
+        assert_eq!(
+            pty_proxy_shell_name(&argv(&["atuin", "pty-proxy", "--shell=/bin/fish"])),
+            Some("fish".to_string())
+        );
+        assert_eq!(pty_proxy_shell_name(&argv(&["atuin", "pty-proxy"])), None);
+        assert_eq!(
+            pty_proxy_shell_name(&argv(&["atuin", "history", "list"])),
+            None
+        );
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn nested_pty_shell_pid_requires_one_child_on_another_terminal() {
+        let candidate = |pid, tty, name: &str| NestedShellCandidate {
+            pid,
+            tty,
+            name: name.to_string(),
+        };
+
+        assert_eq!(
+            nested_pty_shell_pid(Some(3), Some("bash"), [candidate(10, Some(7), "bash")]),
             Some(10)
         );
         assert_eq!(
-            nested_pty_shell_pid(Some(3), [candidate(10, None), candidate(11, Some(3))]),
+            nested_pty_shell_pid(Some(3), Some("bash"), [candidate(10, Some(7), "helper")]),
+            None,
+            "a helper on another terminal is not the shell named by the proxy"
+        );
+        assert_eq!(
+            nested_pty_shell_pid(Some(3), None, [candidate(10, Some(7), "bash")]),
+            Some(10)
+        );
+        assert_eq!(
+            nested_pty_shell_pid(
+                Some(3),
+                Some("bash"),
+                [candidate(10, None, "bash"), candidate(11, Some(3), "bash")]
+            ),
             None,
             "a child sharing the proxy's terminal is not the nested shell"
         );
         assert_eq!(
-            nested_pty_shell_pid(Some(3), [candidate(10, Some(7)), candidate(11, Some(8))]),
+            nested_pty_shell_pid(
+                Some(3),
+                Some("bash"),
+                [
+                    candidate(10, Some(7), "bash"),
+                    candidate(11, Some(8), "bash")
+                ]
+            ),
             None,
             "ambiguous children keep the proxy instead of guessing"
         );
-        assert_eq!(nested_pty_shell_pid(Some(3), []), None);
+        assert_eq!(
+            nested_pty_shell_pid(
+                Some(3),
+                Some("bash"),
+                [
+                    candidate(10, Some(7), "helper"),
+                    candidate(11, Some(8), "bash")
+                ]
+            ),
+            Some(11),
+            "only the shell named by the proxy counts"
+        );
+        assert_eq!(nested_pty_shell_pid(Some(3), Some("bash"), []), None);
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn real_atuin_pty_proxy_resolves_to_nested_shell() {
+        use portable_pty::{native_pty_system, CommandBuilder, PtySize};
+        use std::io::Write;
+        use std::time::{Duration, Instant};
+
+        let available = std::process::Command::new("atuin")
+            .arg("--version")
+            .output()
+            .is_ok_and(|output| output.status.success());
+        if !available {
+            eprintln!("skipping real atuin pty-proxy test: atuin is not installed");
+            return;
+        }
+
+        let pair = native_pty_system()
+            .openpty(PtySize {
+                rows: 24,
+                cols: 80,
+                pixel_width: 0,
+                pixel_height: 0,
+            })
+            .expect("open pty for atuin pty-proxy");
+        let mut command = CommandBuilder::new("atuin");
+        command.arg("pty-proxy");
+        command.arg("--shell");
+        command.arg("/bin/sh");
+        let mut child = pair
+            .slave
+            .spawn_command(command)
+            .expect("spawn atuin pty-proxy");
+        drop(pair.slave);
+        let proxy_pid = child.process_id().expect("atuin pty-proxy has a pid");
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut nested_shell_pid = None;
+        while Instant::now() < deadline {
+            let resolved = pane_shell_pid(proxy_pid);
+            if resolved != proxy_pid {
+                nested_shell_pid = Some(resolved);
+                break;
+            }
+            if child.try_wait().expect("poll atuin pty-proxy").is_some() {
+                panic!("atuin pty-proxy exited before starting its nested shell");
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        let nested_shell_pid =
+            nested_shell_pid.expect("pane_shell_pid did not resolve the nested shell");
+        assert_ne!(nested_shell_pid, proxy_pid);
+
+        let mut writer = pair.master.take_writer().expect("pty writer");
+        let _ = writer.write_all(b"exit\n");
+        let _ = writer.flush();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            if child.try_wait().expect("poll atuin pty-proxy").is_some() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        if child.try_wait().expect("poll atuin pty-proxy").is_none() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
     }
 
     #[test]

@@ -478,7 +478,7 @@ fn foreground_member_cwd_different_from_shell(
     shell_pid: u32,
     shell_cwd: Option<&std::path::PathBuf>,
 ) -> Option<std::path::PathBuf> {
-    let job = crate::detect::foreground_job(shell_pid)?;
+    let job = crate::detect::foreground_job_for_shell(shell_pid)?;
     for process in job.processes {
         if process.pid == shell_pid {
             continue;
@@ -3955,10 +3955,24 @@ impl PaneRuntime {
     pub fn follow_cwd(&self) -> Option<std::path::PathBuf> {
         #[cfg(unix)]
         {
-            let leader_cwd = self
-                .io
-                .foreground_process_group_id()
-                .and_then(usable_process_cwd);
+            let pid = self.child_pid.load(Ordering::Acquire);
+            let leader_cwd = if pid == 0 {
+                None
+            } else {
+                let shell_pid = crate::platform::pane_shell_pid(pid);
+                if shell_pid != pid {
+                    crate::platform::foreground_process_group_id_for_shell(shell_pid)
+                        .and_then(usable_process_cwd)
+                } else {
+                    self.io
+                        .foreground_process_group_id()
+                        .and_then(usable_process_cwd)
+                        .or_else(|| {
+                            crate::platform::foreground_process_group_id_for_shell(shell_pid)
+                                .and_then(usable_process_cwd)
+                        })
+                }
+            };
             leader_cwd.or_else(|| self.cwd())
         }
 
@@ -3973,19 +3987,29 @@ impl PaneRuntime {
         #[cfg(unix)]
         {
             let pid = self.child_pid.load(Ordering::Acquire);
-            let shell_cwd = absolute_process_cwd(pid);
-            let foreground_pgid = self
-                .io
-                .foreground_process_group_id()
-                .or_else(|| crate::platform::foreground_process_group_id(pid));
+            if pid == 0 {
+                return None;
+            }
+            let shell_pid = crate::platform::pane_shell_pid(pid);
+            let shell_cwd = absolute_process_cwd(shell_pid);
+            let foreground_pgid = if shell_pid != pid {
+                // A pty proxy keeps the pane's tty: its tcgetpgrp names the proxy,
+                // not the nested shell's foreground group.
+                crate::platform::foreground_process_group_id_for_shell(shell_pid)
+            } else {
+                self.io
+                    .foreground_process_group_id()
+                    .or_else(|| crate::platform::foreground_process_group_id_for_shell(shell_pid))
+            };
             let leader_cwd = foreground_pgid.and_then(absolute_process_cwd);
 
             // The group leader's cwd is authoritative (issue #3270): a helper
             // process that chdirs elsewhere inside the same foreground group
             // must not override it. Scan other members only when the leader's
             // cwd cannot be read at all.
-            leader_cwd
-                .or_else(|| foreground_member_cwd_different_from_shell(pid, shell_cwd.as_ref()))
+            leader_cwd.or_else(|| {
+                foreground_member_cwd_different_from_shell(shell_pid, shell_cwd.as_ref())
+            })
         }
 
         #[cfg(not(unix))]

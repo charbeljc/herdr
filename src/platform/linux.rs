@@ -397,9 +397,11 @@ fn pty_proxy_nested_shell_pid_with(
     read_children: impl Fn(u32) -> Vec<u32>,
     read_stat: impl Fn(u32) -> Option<ProcessJobStat>,
 ) -> Option<u32> {
-    if !super::is_pty_proxy_argv(&read_argv(pid)?) {
+    let argv = read_argv(pid)?;
+    if !super::is_pty_proxy_argv(&argv) {
         return None;
     }
+    let expected_shell = super::pty_proxy_shell_name(&argv);
 
     let candidates = read_children(pid)
         .into_iter()
@@ -408,11 +410,16 @@ fn pty_proxy_nested_shell_pid_with(
             (stat.tty > 0).then_some(super::NestedShellCandidate {
                 pid: child,
                 tty: Some(stat.tty as u32),
+                name: stat.comm,
             })
         })
         .collect::<Vec<_>>();
 
-    super::nested_pty_shell_pid((proxy_tty > 0).then_some(proxy_tty as u32), candidates)
+    super::nested_pty_shell_pid(
+        (proxy_tty > 0).then_some(proxy_tty as u32),
+        expected_shell.as_deref(),
+        candidates,
+    )
 }
 
 /// Direct children of `pid`, bounded by the same per-root budget the
@@ -719,10 +726,6 @@ pub fn foreground_group_leader_job(process_group_id: u32) -> Option<ForegroundJo
             argv,
         }],
     })
-}
-
-pub fn foreground_process_group_id(child_pid: u32) -> Option<u32> {
-    foreground_process_group_id_for_shell(pane_shell_pid(child_pid))
 }
 
 /// Foreground process group of an already-resolved pane shell.
@@ -1731,6 +1734,29 @@ mod tests {
             pty_proxy_nested_shell_pid_with(200, 34818, argv, children, stat),
             None,
             "a non-proxy process keeps the pane child as its shell"
+        );
+    }
+
+    #[test]
+    fn pty_proxy_resolution_ignores_a_helper_on_its_own_terminal() {
+        let argv = |_pid| {
+            Some(
+                ["atuin", "pty-proxy", "--shell", "/bin/bash"]
+                    .map(str::to_string)
+                    .to_vec(),
+            )
+        };
+        let children = |pid| (pid == 100).then_some(vec![101]).unwrap_or_default();
+        let stat = |pid| match pid {
+            100 => Some(proxy_stat("atuin", 34818)),
+            101 => Some(proxy_stat("helper", 34823)),
+            _ => None,
+        };
+
+        assert_eq!(
+            pty_proxy_nested_shell_pid_with(100, 34818, argv, children, stat),
+            None,
+            "a helper must not be taken for the shell named by --shell"
         );
     }
 
