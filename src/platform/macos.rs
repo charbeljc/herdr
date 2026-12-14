@@ -618,7 +618,7 @@ pub fn foreground_process_group_id_for_shell(shell_pid: u32) -> Option<u32> {
 
     let ret = unsafe {
         libc::proc_pidinfo(
-            pid as libc::c_int,
+            shell_pid as libc::c_int,
             libc::PROC_PIDTBSDINFO,
             0,
             &mut info as *mut _ as *mut libc::c_void,
